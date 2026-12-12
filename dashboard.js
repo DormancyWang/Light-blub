@@ -1,13 +1,22 @@
 const storagePrefix = "page-marker:";
+const {
+  MARKER_COLORS,
+  COLOR_LABELS,
+  normalizeColor,
+  filterPageGroups,
+  formatMarkdown,
+  formatJson,
+  buildExportFilename
+} = globalThis.DashboardUtils;
 const groupsContainer = document.querySelector("#groups");
 const countLabel = document.querySelector("#count");
 const searchInput = document.querySelector("#search");
-const markerColors = {
-  yellow: "#ffe36e",
-  mint: "#9fe3c1",
-  coral: "#ffb6a6"
-};
+const colorFilterButtons = Array.from(document.querySelectorAll("#color-filters .color-filter"));
+const exportMdButton = document.querySelector("#export-md");
+const exportJsonButton = document.querySelector("#export-json");
 let pageGroups = [];
+let filteredGroups = [];
+let activeColor = "all";
 const expandedPages = new Set();
 
 function pageDetails(urlText) {
@@ -46,10 +55,12 @@ async function updateAnnotationNote(storageKey, id, note) {
 
 function createItem(annotation, storageKey) {
   const item = document.createElement("li");
+  const colorKey = normalizeColor(annotation.color);
   item.className = "item";
   item.dataset.style = annotation.style;
+  item.dataset.color = colorKey;
   item.setAttribute("role", "treeitem");
-  item.style.setProperty("--marker-color", markerColors[annotation.color] || markerColors.yellow);
+  item.style.setProperty("--marker-color", MARKER_COLORS[colorKey] || MARKER_COLORS.yellow);
 
   const excerpt = document.createElement("p");
   excerpt.className = "excerpt";
@@ -111,28 +122,87 @@ function createItem(annotation, storageKey) {
   return item;
 }
 
-function renderDashboard() {
-  const query = searchInput.value.trim().toLocaleLowerCase();
-  const groups = pageGroups.map((group) => {
-    const matchesUrl = group.url.toLocaleLowerCase().includes(query);
-    const annotations = matchesUrl
-      ? group.annotations
-      : group.annotations.filter((annotation) => `${annotation.text}\n${annotation.note || ""}`.toLocaleLowerCase().includes(query));
-    return { ...group, annotations };
-  }).filter((group) => group.annotations.length > 0);
+function setActiveColor(color) {
+  activeColor = color || "all";
+  for (const button of colorFilterButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.color === activeColor));
+  }
+  renderDashboard();
+}
 
-  const total = groups.reduce((sum, group) => sum + group.annotations.length, 0);
-  countLabel.textContent = query
-    ? `${total} 条匹配标记，分布在 ${groups.length} 个页面`
-    : `${total} 条标记，分布在 ${groups.length} 个页面`;
+function updateExportButtons(total) {
+  const disabled = total === 0;
+  exportMdButton.disabled = disabled;
+  exportJsonButton.disabled = disabled;
+}
+
+function exportAnnotations(format) {
+  const total = filteredGroups.reduce((sum, group) => sum + group.annotations.length, 0);
+  if (total === 0) return;
+
+  const isJson = format === "json";
+  const now = new Date();
+  const options = {
+    exportedAt: now.toISOString(),
+    query: searchInput.value.trim(),
+    color: activeColor
+  };
+  const content = isJson
+    ? formatJson(filteredGroups, options)
+    : formatMarkdown(filteredGroups, options);
+  const mimeType = isJson
+    ? "application/json;charset=utf-8"
+    : "text/markdown;charset=utf-8";
+  const filename = buildExportFilename(format, now);
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+}
+
+function renderDashboard() {
+  const query = searchInput.value.trim();
+  const hasQuery = Boolean(query);
+  const hasColorFilter = activeColor !== "all";
+  const colorLabel = COLOR_LABELS[activeColor] || activeColor;
+
+  filteredGroups = filterPageGroups(pageGroups, { query, color: activeColor });
+
+  const total = filteredGroups.reduce((sum, group) => sum + group.annotations.length, 0);
+  const totalAll = pageGroups.reduce((sum, group) => sum + group.annotations.length, 0);
+  updateExportButtons(total);
+
+  if (hasQuery && hasColorFilter) {
+    countLabel.textContent = `${total} 条匹配标记（${colorLabel}），分布在 ${filteredGroups.length} 个页面`;
+  } else if (hasColorFilter) {
+    countLabel.textContent = `${total} 条${colorLabel}标记，分布在 ${filteredGroups.length} 个页面`;
+  } else if (hasQuery) {
+    countLabel.textContent = `${total} 条匹配标记，分布在 ${filteredGroups.length} 个页面`;
+  } else {
+    countLabel.textContent = `${total} 条标记，分布在 ${filteredGroups.length} 个页面`;
+  }
   groupsContainer.replaceChildren();
 
-  if (!groups.length) {
+  if (!filteredGroups.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
-    empty.textContent = query
-      ? "没有找到匹配的片段或 URL。"
-      : "还没有标记。打开文档页面，选中文字即可开始整理。";
+    if (totalAll === 0) {
+      empty.textContent = "还没有标记。打开文档页面，选中文字即可开始整理。";
+    } else if (hasQuery && hasColorFilter) {
+      empty.textContent = `没有找到匹配的${colorLabel}标记。`;
+    } else if (hasColorFilter) {
+      empty.textContent = `当前没有${colorLabel}标记。`;
+    } else {
+      empty.textContent = "没有找到匹配的片段、笔记或 URL。";
+    }
     groupsContainer.append(empty);
     return;
   }
@@ -140,13 +210,13 @@ function renderDashboard() {
   const tree = document.createElement("ul");
   tree.className = "tree";
   tree.setAttribute("role", "tree");
-  for (const group of groups) {
+  for (const group of filteredGroups) {
     const pageNode = document.createElement("li");
     pageNode.className = "tree-node";
     pageNode.setAttribute("role", "none");
     const details = document.createElement("details");
     details.className = "group";
-    details.open = Boolean(query) || expandedPages.has(group.key);
+    details.open = hasQuery || hasColorFilter || expandedPages.has(group.key);
     details.addEventListener("toggle", () => {
       if (details.open) expandedPages.add(group.key);
       else expandedPages.delete(group.key);
@@ -188,6 +258,13 @@ async function loadDashboard() {
 }
 
 searchInput.addEventListener("input", renderDashboard);
+for (const button of colorFilterButtons) {
+  button.addEventListener("click", () => {
+    setActiveColor(button.dataset.color || "all");
+  });
+}
+exportMdButton.addEventListener("click", () => exportAnnotations("md"));
+exportJsonButton.addEventListener("click", () => exportAnnotations("json"));
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local" && Object.keys(changes).some((key) => key.startsWith(storagePrefix))) {
     loadDashboard();
