@@ -16,6 +16,7 @@ function createPage(body, initialStored = {}) {
     url: "https://example.test/article"
   });
   const stored = { ...initialStored };
+  const changeListeners = [];
   dom.window.chrome = {
     runtime: { id: "test-extension" },
     storage: {
@@ -30,7 +31,11 @@ function createPage(body, initialStored = {}) {
           delete stored[key];
         }
       },
-      onChanged: { addListener() {} }
+      onChanged: {
+        addListener(listener) {
+          changeListeners.push(listener);
+        }
+      }
     }
   };
   let uuidCounter = 0;
@@ -43,7 +48,12 @@ function createPage(body, initialStored = {}) {
   dom.window.eval(annotationRendererScript);
   dom.window.eval(contentUIScript);
   dom.window.eval(contentScript);
-  return { dom, stored };
+  function emitStorageChange(changes, areaName = "local") {
+    for (const listener of changeListeners) {
+      listener(changes, areaName);
+    }
+  }
+  return { dom, stored, emitStorageChange };
 }
 
 async function markText(dom, textNode, start, end) {
@@ -418,6 +428,479 @@ test("AnnotationRenderer.render rejects collapsed ranges and avoids empty split 
     );
     assert.equal(emptyTextNodes.length, 0);
   } finally {
+    dom.window.close();
+  }
+});
+
+test("cross-tab external add renders new highlights to DOM without duplicating existing marks", async () => {
+  const storageKey = "page-marker:https://example.test/article";
+  const existing = {
+    id: "existing-1",
+    text: "Alpha",
+    prefix: "",
+    suffix: " Beta Gamma",
+    color: "yellow",
+    note: "existing note"
+  };
+  const externalOne = {
+    id: "external-2",
+    text: "Beta",
+    prefix: "Alpha ",
+    suffix: " Gamma",
+    color: "mint",
+    note: "from tab B"
+  };
+  const externalTwo = {
+    id: "external-3",
+    text: "Gamma",
+    prefix: "Alpha Beta ",
+    suffix: "",
+    color: "coral",
+    note: ""
+  };
+  const brokenExternal = { id: "broken-external", color: "yellow", note: "" };
+  Object.defineProperty(brokenExternal, "text", {
+    enumerable: true,
+    get() {
+      throw new Error("corrupted external getter");
+    }
+  });
+
+  const { dom, emitStorageChange } = createPage("<p>Alpha Beta Gamma</p>", {
+    [storageKey]: [existing]
+  });
+  const errors = [];
+  const originalConsoleError = dom.window.console.error;
+  dom.window.console.error = (...args) => errors.push(args);
+
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // 初始已渲染 existing-1
+    assert.equal(dom.window.document.querySelectorAll('.page-marker-highlight[data-marker-id="existing-1"]').length, 1);
+
+    // 忽略非 local 区域的变更
+    emitStorageChange({ [storageKey]: { newValue: [existing, externalOne] } }, "sync");
+    assert.equal(dom.window.document.querySelector('.page-marker-highlight[data-marker-id="external-2"]'), null);
+
+    // 触发外部新增（包含已存在项、同一文本节点上的多条新增项、以及一条会抛错的损坏项）
+    emitStorageChange({
+      [storageKey]: {
+        oldValue: [existing],
+        newValue: [existing, brokenExternal, externalOne, externalTwo]
+      }
+    });
+
+    const p = dom.window.document.querySelector("p");
+    const highlights = [...p.querySelectorAll(".page-marker-highlight")];
+
+    assert.equal(p.textContent, "Alpha Beta Gamma");
+    assert.deepEqual(
+      highlights.map((el) => ({ id: el.dataset.markerId, text: el.textContent })),
+      [
+        { id: "existing-1", text: "Alpha" },
+        { id: "external-2", text: "Beta" },
+        { id: "external-3", text: "Gamma" }
+      ]
+    );
+    // 已有标注不被重复包裹，新增带笔记标注有 data-has-note
+    assert.equal(p.querySelectorAll('.page-marker-highlight[data-marker-id="existing-1"]').length, 1);
+    assert.equal(
+      p.querySelector('.page-marker-highlight[data-marker-id="external-2"]').dataset.hasNote,
+      "true"
+    );
+    assert.equal(errors.some((args) => args[0] === "Failed to render external annotation:" && args[1] === "broken-external"), true);
+
+    // 重复收到相同数据不应重复包裹
+    emitStorageChange({
+      [storageKey]: {
+        newValue: [existing, externalOne, externalTwo]
+      }
+    });
+    assert.equal(p.querySelectorAll(".page-marker-highlight").length, 3);
+  } finally {
+    dom.window.console.error = originalConsoleError;
+    dom.window.close();
+  }
+});
+
+test("cross-tab external update refreshes open popover note, editor, and color buttons", async () => {
+  const storageKey = "page-marker:https://example.test/article";
+  const initial = {
+    id: "ann-1",
+    text: "important",
+    prefix: "Some ",
+    suffix: " text",
+    color: "yellow",
+    note: "old note"
+  };
+
+  const { dom, emitStorageChange } = createPage("<p>Some important text</p>", {
+    [storageKey]: [initial]
+  });
+
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const mark = dom.window.document.querySelector('.page-marker-highlight[data-marker-id="ann-1"]');
+    assert.ok(mark);
+    mark.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true, clientX: 20, clientY: 20 }));
+
+    const shadow = dom.window.document.querySelector("#page-marker-notes-host").shadowRoot;
+    const popover = shadow.querySelector(".note-popover");
+    const popoverNote = shadow.querySelector(".popover-note");
+    const popoverEditor = shadow.querySelector(".popover-editor");
+    const yellowBtn = shadow.querySelector('.note-color[data-color="yellow"]');
+    const mintBtn = shadow.querySelector('.note-color[data-color="mint"]');
+    const coralBtn = shadow.querySelector('.note-color[data-color="coral"]');
+
+    assert.equal(popover.classList.contains("visible"), true);
+    assert.equal(popoverNote.textContent, "old note");
+    assert.equal(popoverEditor.value, "old note");
+    assert.equal(yellowBtn.getAttribute("aria-pressed"), "true");
+
+    // 外部更新 note 和 color（非编辑态）
+    const updated1 = { ...initial, color: "mint", note: "updated from dashboard" };
+    emitStorageChange({ [storageKey]: { oldValue: [initial], newValue: [updated1] } });
+
+    assert.equal(popoverNote.textContent, "updated from dashboard");
+    assert.equal(popoverEditor.value, "updated from dashboard");
+    assert.equal(yellowBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(mintBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(mark.style.backgroundColor, "rgb(159, 227, 193)");
+    assert.equal(mark.dataset.hasNote, "true");
+
+    // 外部清空 note -> 显示默认文案并移除笔记指示器
+    const updated2 = { ...updated1, note: "" };
+    emitStorageChange({ [storageKey]: { oldValue: [updated1], newValue: [updated2] } });
+
+    assert.equal(popoverNote.textContent, "没有附加笔记。");
+    assert.equal(popoverEditor.value, "");
+    assert.equal(mark.hasAttribute("data-has-note"), false);
+
+    // 处于编辑态时，外部更新应刷新 .popover-note 和颜色按钮，但不覆盖正在编辑的草稿
+    shadow.querySelector(".edit-note").click();
+    popoverEditor.value = "local draft";
+    const updated3 = { ...updated2, color: "coral", note: "remote edit" };
+    emitStorageChange({ [storageKey]: { oldValue: [updated2], newValue: [updated3] } });
+
+    assert.equal(popoverNote.textContent, "remote edit");
+    assert.equal(popoverEditor.value, "local draft");
+    assert.equal(coralBtn.getAttribute("aria-pressed"), "true");
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("cross-tab external delete removes highlight and closes open popover", async () => {
+  const storageKey = "page-marker:https://example.test/article";
+  const ann1 = {
+    id: "del-1",
+    text: "Alpha",
+    prefix: "",
+    suffix: " Beta",
+    color: "yellow",
+    note: "note 1"
+  };
+  const ann2 = {
+    id: "keep-2",
+    text: "Beta",
+    prefix: "Alpha ",
+    suffix: "",
+    color: "mint",
+    note: ""
+  };
+
+  const { dom, emitStorageChange } = createPage("<p>Alpha Beta</p>", {
+    [storageKey]: [ann1, ann2]
+  });
+
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const p = dom.window.document.querySelector("p");
+    const mark1 = p.querySelector('.page-marker-highlight[data-marker-id="del-1"]');
+    assert.ok(mark1);
+
+    // 打开浮窗并进入编辑态
+    mark1.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true, clientX: 15, clientY: 15 }));
+    const shadow = dom.window.document.querySelector("#page-marker-notes-host").shadowRoot;
+    const popover = shadow.querySelector(".note-popover");
+    shadow.querySelector(".edit-note").click();
+    assert.equal(popover.classList.contains("visible"), true);
+    assert.equal(popover.classList.contains("editing"), true);
+
+    // 外部删除 ann1
+    emitStorageChange({ [storageKey]: { oldValue: [ann1, ann2], newValue: [ann2] } });
+
+    assert.equal(p.querySelector('.page-marker-highlight[data-marker-id="del-1"]'), null);
+    assert.ok(p.querySelector('.page-marker-highlight[data-marker-id="keep-2"]'));
+    assert.equal(p.textContent, "Alpha Beta");
+    assert.equal(popover.classList.contains("visible"), false);
+    assert.equal(popover.classList.contains("editing"), false);
+
+    // 打开 ann2 的浮窗后，外部删除最后一条（chrome.storage.local.remove -> newValue: undefined）
+    const mark2 = p.querySelector('.page-marker-highlight[data-marker-id="keep-2"]');
+    mark2.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true, clientX: 15, clientY: 15 }));
+    assert.equal(popover.classList.contains("visible"), true);
+
+    emitStorageChange({ [storageKey]: { oldValue: [ann2], newValue: undefined } });
+
+    assert.equal(p.querySelector(".page-marker-highlight"), null);
+    assert.equal(p.textContent, "Alpha Beta");
+    assert.equal(popover.classList.contains("visible"), false);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test("AnnotationStore.handleExternalChange never deadlocks syncInProgress on malformed data or listener errors", async () => {
+  const { dom, stored } = createPage("<p>test</p>");
+  const storageKey = "page-marker:unit-sync-test";
+  const originalConsoleError = dom.window.console.error;
+  dom.window.console.error = () => {};
+
+  try {
+    const store = new dom.window.PageMarkerAnnotationStore(storageKey);
+
+    // 1. 非数组 newValue（字符串、对象、数字）
+    store.handleExternalChange("corrupted-string");
+    assert.equal(store.syncInProgress, false);
+    store.handleExternalChange({ not: "an array" });
+    assert.equal(store.syncInProgress, false);
+    store.handleExternalChange(12345);
+    assert.equal(store.syncInProgress, false);
+
+    // 2. 含 null、缺 id、空 id、非字符串 id、id getter 抛错的数组条目
+    const throwingIdItem = {};
+    Object.defineProperty(throwingIdItem, "id", {
+      enumerable: true,
+      get() {
+        throw new Error("bad id getter");
+      }
+    });
+    const validItem = { id: "valid-1", text: "ok", prefix: "", suffix: "", color: "yellow", note: "" };
+
+    store.handleExternalChange([null, undefined, {}, { id: "" }, { id: "   " }, { id: 42 }, throwingIdItem, validItem]);
+    assert.equal(store.syncInProgress, false);
+    assert.deepEqual(Array.from(store.getAll()), [validItem]);
+
+    // 3. 订阅监听器抛错
+    const unsubscribe = store.subscribe(() => {
+      throw new Error("subscriber failure");
+    });
+    const validItem2 = { id: "valid-2", text: "ok2", prefix: "", suffix: "", color: "mint", note: "n" };
+    store.handleExternalChange([validItem, validItem2]);
+    assert.equal(store.syncInProgress, false);
+    assert.equal(store.getAll().length, 2);
+    unsubscribe();
+
+    // 4. 内部意外抛错（模拟 notify 自身抛错），验证 try...finally 必然复位 syncInProgress
+    const originalNotify = store.notify;
+    store.notify = () => {
+      throw new Error("forced internal failure");
+    };
+    assert.throws(() => store.handleExternalChange([validItem]), /forced internal failure/);
+    assert.equal(store.syncInProgress, false);
+    store.notify = originalNotify;
+
+    // 5. 异常之后正常的 add / update / remove 仍能正常 persist() 落盘
+    const added = { id: "after-error", text: "fresh", prefix: "", suffix: "", color: "coral", note: "" };
+    await store.add(added);
+    assert.ok(stored[storageKey].some((item) => item.id === "after-error"));
+
+    await store.update("after-error", { note: "persisted" });
+    assert.equal(stored[storageKey].find((item) => item.id === "after-error").note, "persisted");
+
+    await store.remove("after-error");
+    assert.equal(stored[storageKey].some((item) => item.id === "after-error"), false);
+  } finally {
+    dom.window.console.error = originalConsoleError;
+    dom.window.close();
+  }
+});
+
+test("AnnotationStore serializes concurrent writes and rolls back memory on storage failure", async () => {
+  const { dom } = createPage("<p>queue test</p>");
+  const storageKey = "page-marker:unit-queue-test";
+  const originalConsoleError = dom.window.console.error;
+  dom.window.console.error = () => {};
+
+  try {
+    let persistedValue = undefined;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const writeSnapshots = [];
+    const delays = [30, 10, 5, 1];
+    let callIndex = 0;
+    let failNextWrite = false;
+
+    dom.window.chrome.storage.local = {
+      async get(defaults) {
+        return persistedValue === undefined ? { ...defaults } : { [storageKey]: persistedValue };
+      },
+      async set(values) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const delay = delays[callIndex++] ?? 0;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        inFlight -= 1;
+        if (failNextWrite) {
+          failNextWrite = false;
+          throw new Error("QUOTA_BYTES exceeded");
+        }
+        persistedValue = structuredClone(values[storageKey]);
+        writeSnapshots.push(structuredClone(values[storageKey]));
+      },
+      async remove(key) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        if (failNextWrite) {
+          failNextWrite = false;
+          throw new Error("remove failed");
+        }
+        if (key === storageKey) {
+          persistedValue = undefined;
+          writeSnapshots.push([]);
+        }
+      }
+    };
+
+    const store = new dom.window.PageMarkerAnnotationStore(storageKey);
+    const a1 = { id: "q-1", text: "one", prefix: "", suffix: "", color: "yellow", note: "" };
+    const a2 = { id: "q-2", text: "two", prefix: "", suffix: "", color: "mint", note: "" };
+
+    // 1. 连续并发调用 add / update / add / remove（故意让先发请求的延迟更长）
+    await Promise.all([
+      store.add(a1),
+      store.update("q-1", { note: "updated-1" }),
+      store.add(a2),
+      store.remove("q-1")
+    ]);
+
+    assert.equal(maxInFlight, 1, "storage writes must be strictly serialized");
+    assert.deepEqual(
+      writeSnapshots.map((snap) => snap.map((item) => `${item.id}:${item.note}`)),
+      [
+        ["q-1:"],
+        ["q-1:updated-1"],
+        ["q-1:updated-1", "q-2:"],
+        ["q-2:"]
+      ]
+    );
+    assert.deepEqual(Array.from(store.getAll()), [a2]);
+    assert.deepEqual(persistedValue, [a2]);
+
+    // 2. add 写入失败：回滚内存、不触发 added 通知，且后续写入正常
+    const events = [];
+    store.subscribe((ev) => events.push(ev));
+
+    const a3 = { id: "q-3", text: "three", prefix: "", suffix: "", color: "coral", note: "" };
+    failNextWrite = true;
+    await assert.rejects(() => store.add(a3), /QUOTA_BYTES exceeded/);
+    assert.equal(store.get("q-3"), undefined);
+    assert.deepEqual(Array.from(store.getAll()), [a2]);
+    assert.equal(events.length, 0);
+
+    // 3. update 写入失败：回滚内存到旧值、不触发 updated 通知
+    failNextWrite = true;
+    await assert.rejects(() => store.update("q-2", { color: "coral", note: "should rollback" }), /QUOTA_BYTES exceeded/);
+    assert.deepEqual(store.get("q-2"), a2);
+    assert.equal(events.length, 0);
+
+    // 4. remove 写入失败：回滚内存保留条目、不触发 removed 通知
+    failNextWrite = true;
+    await assert.rejects(() => store.remove("q-2"), /remove failed/);
+    assert.deepEqual(store.get("q-2"), a2);
+    assert.equal(events.length, 0);
+
+    // 5. 失败后队列未损坏，后续正常写入成功落盘
+    await store.update("q-2", { note: "recovered" });
+    assert.equal(store.get("q-2").note, "recovered");
+    assert.equal(persistedValue[0].note, "recovered");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "updated");
+  } finally {
+    dom.window.console.error = originalConsoleError;
+    dom.window.close();
+  }
+});
+
+test("content UI gracefully handles storage persistence failures without orphan highlights or unhandled rejections", async () => {
+  const storageKey = "page-marker:https://example.test/article";
+  const { dom, stored } = createPage("<p>rollback target and keep</p>");
+  const originalConsoleError = dom.window.console.error;
+  const errors = [];
+  dom.window.console.error = (...args) => errors.push(args);
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const originalSet = dom.window.chrome.storage.local.set;
+    const originalRemove = dom.window.chrome.storage.local.remove;
+
+    // 1. 新增保存失败 -> 回滚 DOM 高亮，不留孤立高亮
+    dom.window.chrome.storage.local.set = async () => {
+      throw new Error("storage write denied");
+    };
+
+    const p = dom.window.document.querySelector("p");
+    await markText(dom, p.firstChild, 0, 8);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(p.querySelector(".page-marker-highlight"), null);
+    assert.equal(p.textContent, "rollback target and keep");
+    assert.equal(errors.some((args) => args[0] === "Failed to save annotation:"), true);
+
+    // 2. 恢复 storage 后正常创建标注，再验证修改颜色/保存笔记/删除失败时的优雅降级
+    dom.window.chrome.storage.local.set = originalSet;
+    await markText(dom, p.firstChild, 0, 8);
+    const mark = p.querySelector(".page-marker-highlight");
+    assert.ok(mark);
+    assert.equal(stored[storageKey].length, 1);
+
+    mark.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true, clientX: 10, clientY: 10 }));
+    const shadow = dom.window.document.querySelector("#page-marker-notes-host").shadowRoot;
+    const popover = shadow.querySelector(".note-popover");
+
+    dom.window.chrome.storage.local.set = async () => {
+      throw new Error("update denied");
+    };
+    dom.window.chrome.storage.local.remove = async () => {
+      throw new Error("remove denied");
+    };
+
+    // 修改颜色失败 -> 不更新高亮颜色且无未捕获 Rejection
+    shadow.querySelector('.note-color[data-color="mint"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(mark.style.backgroundColor, "rgb(255, 227, 110)");
+
+    // 保存笔记失败 -> 保留编辑态且无未捕获 Rejection
+    shadow.querySelector(".edit-note").click();
+    shadow.querySelector(".popover-editor").value = "unsaved note";
+    shadow.querySelector(".save-note").click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(popover.classList.contains("editing"), true);
+    assert.equal(shadow.querySelector(".popover-note").textContent, "没有附加笔记。");
+
+    // 删除标记失败 -> 保留 DOM 高亮且无未捕获 Rejection
+    shadow.querySelector(".cancel-edit").click();
+    shadow.querySelector(".delete-mark").click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(p.querySelector(".page-marker-highlight"));
+    assert.equal(popover.classList.contains("visible"), true);
+
+    assert.equal(unhandled.length, 0);
+    dom.window.chrome.storage.local.remove = originalRemove;
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    dom.window.console.error = originalConsoleError;
     dom.window.close();
   }
 });
