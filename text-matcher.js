@@ -132,28 +132,34 @@
 
     // 根据anchor查找Range
     findRange(anchor, textIndex = null) {
+      if (!anchor || typeof anchor.text !== "string" || anchor.text.length === 0) {
+        return null;
+      }
+
       const index = textIndex || this.buildTextIndex();
       const { joined, offsets } = index;
+      const expectedPrefix = typeof anchor.prefix === "string" ? anchor.prefix : "";
+      const expectedSuffix = typeof anchor.suffix === "string" ? anchor.suffix : "";
 
       let searchFrom = 0;
 
       // 在拼接的文本中查找匹配
       while (searchFrom < joined.length) {
-        const textIndex = joined.indexOf(anchor.text, searchFrom);
-        if (textIndex < 0) return null;
+        const matchIndex = joined.indexOf(anchor.text, searchFrom);
+        if (matchIndex < 0) return null;
 
         // 验证前后文是否匹配
-        const prefixStart = Math.max(0, textIndex - anchor.prefix.length);
-        const prefix = joined.slice(prefixStart, textIndex);
-        const suffixEnd = textIndex + anchor.text.length + anchor.suffix.length;
-        const suffix = joined.slice(textIndex + anchor.text.length, suffixEnd);
+        const prefixStart = Math.max(0, matchIndex - expectedPrefix.length);
+        const prefix = joined.slice(prefixStart, matchIndex);
+        const suffixEnd = matchIndex + anchor.text.length + expectedSuffix.length;
+        const suffix = joined.slice(matchIndex + anchor.text.length, suffixEnd);
 
-        if (prefix === anchor.prefix && suffix === anchor.suffix) {
+        if (prefix === expectedPrefix && suffix === expectedSuffix) {
           // 找到了匹配的文本，现在定位到具体的节点和偏移
           const startEntry = offsets.find((item) =>
-            textIndex >= item.start && textIndex < item.end
+            matchIndex >= item.start && matchIndex < item.end
           );
-          const endIndex = textIndex + anchor.text.length;
+          const endIndex = matchIndex + anchor.text.length;
           const endEntry = [...offsets].reverse().find((item) =>
             endIndex > item.start && endIndex <= item.end
           );
@@ -161,13 +167,13 @@
           if (!startEntry || !endEntry) return null;
 
           const range = document.createRange();
-          range.setStart(startEntry.node, textIndex - startEntry.start);
+          range.setStart(startEntry.node, matchIndex - startEntry.start);
           range.setEnd(endEntry.node, endIndex - endEntry.start);
           return range;
         }
 
-        // 继续查找下一个匹配
-        searchFrom = textIndex + anchor.text.length;
+        // 继续查找下一个匹配（按 1 步进避免跳过重叠前缀候选）
+        searchFrom = matchIndex + 1;
       }
 
       return null;
