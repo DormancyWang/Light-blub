@@ -75,12 +75,59 @@
     }
 
     // 再保存到store
-    await store.add(annotation);
+    try {
+      await store.add(annotation);
+    } catch (error) {
+      renderer.remove(annotation.id);
+      console.error("Failed to save annotation:", error);
+      return;
+    }
 
     // 清理UI
     window.getSelection()?.removeAllRanges();
     ui.noteInput.value = "";
     hideToolbar();
+  }
+
+  function isAnnotationRendered(annotationId) {
+    if (!annotationId) return false;
+    const existingMarks = renderer.getMarks(annotationId);
+    for (const mark of existingMarks) {
+      if (mark.isConnected) return true;
+    }
+    return false;
+  }
+
+  function renderAnnotationFromAnchor(annotation, textIndex = null) {
+    if (!annotation || isAnnotationRendered(annotation.id)) {
+      return { rendered: false, textIndex };
+    }
+    const currentIndex = textIndex || textMatcher.buildTextIndex();
+    const range = textMatcher.findRange(annotation, currentIndex);
+    if (!range) {
+      return { rendered: false, textIndex: currentIndex };
+    }
+    const rendered = renderer.render(annotation, range);
+    return { rendered, textIndex: rendered ? null : currentIndex };
+  }
+
+  function syncPopover(annotation) {
+    const popoverNote = ui.shadow.querySelector(".popover-note");
+    const noteText = typeof annotation.note === "string" ? annotation.note : "";
+    if (popoverNote) {
+      popoverNote.textContent = noteText.trim() ? noteText : "没有附加笔记。";
+    }
+
+    ui.notePopover.querySelectorAll(".note-color").forEach((button) => {
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.color === annotation.color)
+      );
+    });
+
+    if (!ui.notePopover.classList.contains("editing")) {
+      ui.popoverEditor.value = noteText;
+    }
   }
 
   /**
@@ -94,22 +141,7 @@
     clearTimeout(hidePopoverTimer);
     activeAnnotationId = annotationId;
 
-    // 更新内容
-    ui.shadow.querySelector(".popover-note").textContent =
-      annotation.note || "没有附加笔记。";
-
-    // 更新颜色选择器
-    ui.notePopover.querySelectorAll(".note-color").forEach((button) => {
-      button.setAttribute(
-        "aria-pressed",
-        String(button.dataset.color === annotation.color)
-      );
-    });
-
-    // 更新编辑器（如果不在编辑状态）
-    if (!ui.notePopover.classList.contains("editing")) {
-      ui.popoverEditor.value = annotation.note || "";
-    }
+    syncPopover(annotation);
 
     ui.notePopover.classList.add("visible");
 
@@ -135,6 +167,7 @@
 
   function hideNotePopover() {
     if (ui.notePopover.classList.contains("editing")) return;
+    clearTimeout(hidePopoverTimer);
     ui.notePopover.classList.remove("visible");
     activeAnnotationId = null;
   }
@@ -218,7 +251,11 @@
   ui.notePopover.querySelectorAll(".note-color").forEach((button) => {
     button.addEventListener("click", async () => {
       if (!activeAnnotationId) return;
-      await store.update(activeAnnotationId, { color: button.dataset.color });
+      try {
+        await store.update(activeAnnotationId, { color: button.dataset.color });
+      } catch (error) {
+        console.error("Failed to update annotation color:", error);
+      }
     });
   });
 
@@ -241,19 +278,25 @@
     if (!activeAnnotationId) return;
 
     const note = ui.popoverEditor.value.trim();
-    await store.update(activeAnnotationId, { note });
-
-    ui.shadow.querySelector(".popover-note").textContent =
-      note || "没有附加笔记。";
-    ui.notePopover.classList.remove("editing");
+    try {
+      await store.update(activeAnnotationId, { note });
+      ui.notePopover.classList.remove("editing");
+      ui.popoverEditor.value = note;
+    } catch (error) {
+      console.error("Failed to save annotation note:", error);
+    }
   });
 
   ui.shadow.querySelector(".delete-mark").addEventListener("click", async () => {
     if (!activeAnnotationId) return;
 
-    await store.remove(activeAnnotationId);
-    ui.notePopover.classList.remove("editing");
-    hideNotePopover();
+    try {
+      await store.remove(activeAnnotationId);
+      ui.notePopover.classList.remove("editing");
+      hideNotePopover();
+    } catch (error) {
+      console.error("Failed to remove annotation:", error);
+    }
   });
 
   /**
@@ -264,22 +307,21 @@
 
     switch (type) {
       case "added":
-        // 新增的标注已经在saveAnnotation中渲染了
+        // 仅外部同步新增的标注需要补渲染到 DOM（本地新增已在 saveAnnotation 中渲染）
+        if (event.external && annotation) {
+          try {
+            renderAnnotationFromAnchor(annotation);
+          } catch (error) {
+            console.error("Failed to render external annotation:", annotation?.id, error);
+          }
+        }
         break;
 
       case "updated":
         renderer.update(annotation);
-        // 如果当前正在查看这个标注，更新UI
+        // 如果当前正在查看这个标注，同步刷新浮窗文本、颜色和编辑器
         if (annotation.id === activeAnnotationId) {
-          ui.notePopover.querySelectorAll(".note-color").forEach((button) => {
-            button.setAttribute(
-              "aria-pressed",
-              String(button.dataset.color === annotation.color)
-            );
-          });
-          if (!ui.notePopover.classList.contains("editing")) {
-            ui.popoverEditor.value = annotation.note || "";
-          }
+          syncPopover(annotation);
         }
         break;
 
@@ -287,6 +329,7 @@
         renderer.remove(annotation.id);
         // 如果正在查看被删除的标注，关闭弹窗
         if (annotation.id === activeAnnotationId) {
+          clearTimeout(hidePopoverTimer);
           ui.notePopover.classList.remove("editing");
           hideNotePopover();
         }
@@ -295,19 +338,13 @@
       case "loaded": {
         // 页面加载时恢复标注：渲染会分割文本节点，每次渲染后失效索引并在下次匹配前重建
         let textIndex = null;
-        for (const annotation of event.annotations || []) {
+        for (const item of event.annotations || []) {
           try {
-            if (!textIndex) {
-              textIndex = textMatcher.buildTextIndex();
-            }
-            const range = textMatcher.findRange(annotation, textIndex);
-            if (range) {
-              textIndex = null;
-              renderer.render(annotation, range);
-            }
+            const result = renderAnnotationFromAnchor(item, textIndex);
+            textIndex = result.textIndex;
           } catch (error) {
             textIndex = null;
-            console.error("Failed to restore annotation:", annotation?.id, error);
+            console.error("Failed to restore annotation:", item?.id, error);
           }
         }
         break;
