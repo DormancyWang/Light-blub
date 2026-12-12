@@ -56,32 +56,40 @@
 
     // 渲染标注到DOM
     render(annotation, range) {
-      if (!range) return false;
+      if (!annotation || !range || range.collapsed) return false;
 
+      const { startContainer, startOffset, endContainer, endOffset } = range;
       const nodes = this.textMatcher.getTextNodesInRange(range);
       if (nodes.length === 0) return false;
 
       const marks = new Set();
 
       for (const node of nodes) {
-        const start = node === range.startContainer ? range.startOffset : 0;
-        const end = node === range.endContainer ? range.endOffset : node.length;
+        if (!node.isConnected || !node.parentNode) continue;
+
+        const start = node === startContainer ? Math.max(0, Math.min(startOffset, node.length)) : 0;
+        const end = node === endContainer ? Math.max(0, Math.min(endOffset, node.length)) : node.length;
 
         if (end <= start) continue;
 
-        // 分割文本节点
-        const selected = node.splitText(start);
-        selected.splitText(end - start);
+        // 分割文本节点（避免在偏移 0 或末尾产生多余的空文本节点）
+        const selected = start > 0 ? node.splitText(start) : node;
+        const sliceLength = end - start;
+        if (sliceLength < selected.length) {
+          selected.splitText(sliceLength);
+        }
 
         // 创建并插入标记元素
-        const mark = this.createMark(annotation);
         const parent = selected.parentNode;
         if (!parent) continue;
 
+        const mark = this.createMark(annotation);
         parent.insertBefore(mark, selected);
         mark.append(selected);
         marks.add(mark);
       }
+
+      if (marks.size === 0) return false;
 
       this.markCache.set(annotation.id, marks);
       this.updateNoteIndicator(annotation);

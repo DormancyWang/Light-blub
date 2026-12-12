@@ -292,16 +292,26 @@
         }
         break;
 
-      case "loaded":
-        // 页面加载时恢复标注
-        const textIndex = textMatcher.buildTextIndex();
-        event.annotations.forEach((annotation) => {
-          const range = textMatcher.findRange(annotation, textIndex);
-          if (range) {
-            renderer.render(annotation, range);
+      case "loaded": {
+        // 页面加载时恢复标注：渲染会分割文本节点，每次渲染后失效索引并在下次匹配前重建
+        let textIndex = null;
+        for (const annotation of event.annotations || []) {
+          try {
+            if (!textIndex) {
+              textIndex = textMatcher.buildTextIndex();
+            }
+            const range = textMatcher.findRange(annotation, textIndex);
+            if (range) {
+              textIndex = null;
+              renderer.render(annotation, range);
+            }
+          } catch (error) {
+            textIndex = null;
+            console.error("Failed to restore annotation:", annotation?.id, error);
           }
-        });
+        }
         break;
+      }
     }
   });
 
